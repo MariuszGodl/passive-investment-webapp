@@ -1,119 +1,108 @@
+import csv
 import os
+import re
+import sys
+from decimal import Decimal
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from sqlalchemy import create_engine, text
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.db_and_finance_functions import calculate_apy  # noqa: E402
+from scripts.preprocess_lokaty import compute_term_days  # noqa: E402
 
-def get_db_engine(db_url: str):
-    """Creates and returns a SQLAlchemy engine."""
-    return create_engine(db_url)
-
-
-def load_and_clean_csv(csv_path: str) -> pd.DataFrame:
-    """Loads CSV into a DataFrame and replaces NaNs with None."""
-    print(f"Loading data from {csv_path}...")
-    df = pd.read_csv(csv_path)
-    # Replace nan with None so psycopg2 inserts NULL instead of NaN
-    return df.replace({np.nan: None})
+DEPOSITS_CSV = "data/preprocessed/preprocessed_lokaty_warianty.csv"
+BONDS_CSV = "data/raw/technical-details-bonds.csv"
+BANK_NAMES_CSV = "data/raw/Kody_banków.csv"
 
 
-def insert_banks(conn, df: pd.DataFrame):
-    """Extracts unique banks and inserts them into the database."""
-    initial_count = len(df)
-    banks_df = df[["bank_code"]].drop_duplicates()
-    dropped_count = initial_count - len(banks_df)
-    print(f"Dropped {dropped_count} duplicate banks")
-    for _, row in banks_df.iterrows():
-        conn.execute(
-            text("""
-                INSERT INTO bank (code, name)
-                VALUES (:code, :name)
-            """),
-            {"code": row["bank_code"], "name": f"Brak: {row['bank_code']}"},
-        )
-    print(f"Inserted {len(banks_df)} banks")
+def load_institution_names(csv_path: str) -> dict[str, str]:
+    names = {}
+    with open(csv_path, encoding="utf-8-sig", newline="") as f:
+        # Every line is quoted as a whole, so it has to be parsed twice
+        for line in csv.reader(f):
+            if not line:
+                continue
+            row = next(csv.reader([line[0]]))
+            if len(row) == 2 and row[0] and row[0] != "kod_banku":
+                names[row[0].strip()] = row[1].strip()
+    return names
+
+
+def split_conditions(conditions: str | None) -> list[str] | None:
+    """Turns "1. foo | 2. bar" into ["foo", "bar"]."""
+    result = []
+    for part in (conditions or "").split(" | "):
+        part = re.sub(r"^\d+\.\s*", "", part.strip())
+        if part and part.lower() != "no additional requirements":
+            result.append(part)
+    return result or None
+
+
+def insert_institutions(conn, df: pd.DataFrame, names: dict[str, str]):
+    codes = df["bank_code"].unique()
+    conn.execute(
+        text("INSERT INTO institution (code, name) VALUES (:code, :name)"),
+        [{"code": code, "name": names[code]} for code in codes],
+    )
+    print(f"Inserted {len(codes)} institutions")
 
 
 def insert_products(conn, df: pd.DataFrame):
-    """Extracts unique products and inserts them into the database."""
-    initial_count = len(df)
-    products_df = df[
-        ["bank_code", "product_code", "product_name", "product_type"]
-    ].drop_duplicates(subset=["bank_code", "product_code"])
-    dropped_count = initial_count - len(products_df)
-    print(f"Dropped {dropped_count} duplicate products")
-    for _, row in products_df.iterrows():
-        conn.execute(
-            text("""
-                INSERT INTO product (bank_id, code, name, product_type)
-                SELECT id, :code, :name, :product_type
-                FROM bank WHERE code = :bank_code
-            """),
-            {
-                "bank_code": row["bank_code"],
-                "code": row["product_code"],
-                "name": row["product_name"],
-                "product_type": row["product_type"],
-            },
-        )
-    print(f"Inserted {len(products_df)} products")
+    products = df.drop_duplicates(subset=["bank_code", "product_code"])
+    conn.execute(
+        text("""
+            INSERT INTO product (institution_id, code, name, product_type)
+            SELECT id, :product_code, :product_name, :product_type
+            FROM institution WHERE code = :bank_code
+        """),
+        products[["bank_code", "product_code", "product_name", "product_type"]].to_dict(
+            "records"
+        ),
+    )
+    print(f"Inserted {len(products)} products")
 
 
 def insert_variants(conn, df: pd.DataFrame):
-    """Inserts or updates offer variants into the database."""
-    print("Inserting variants...")
-    initial_count = len(df)
-    variants_df = df.drop_duplicates(
-        subset=["bank_code", "product_code", "variant_code"]
-    )
-    dropped_count = initial_count - len(variants_df)
-    print(f"Dropped {dropped_count} duplicate variants")
-    for _, row in variants_df.iterrows():
-        conn.execute(
-            text("""
-                INSERT INTO offer_variant (
-                    product_id, variant_code,
-                    interest_rate, apy, rate_type, term_value, term_unit,
-                    term_days, currency,
-                    capitalization, interest_payout,
-                    inflation_indexed, early_termination,
-                    interest_details, additional_condition
-                )
-                SELECT p.id, :variant_code,
-                    :interest_rate, :apy, :rate_type, :term_value, :term_unit,
-                    :term_days, :currency,
-                    :capitalization, :interest_payout,
-                    :inflation_indexed, :early_termination,
-                    :interest_details, :additional_condition
-                FROM product p
-                JOIN bank b ON b.id = p.bank_id
-                WHERE p.code = :product_code AND b.code = :bank_code
-            """),
+    variants = df.drop_duplicates(subset=["bank_code", "product_code", "variant_code"])
+    rows = []
+    for row in variants.to_dict("records"):
+        payout = row["interest_payout"]
+        rows.append(
             {
-                "bank_code": row["bank_code"],
-                "product_code": row["product_code"],
-                "variant_code": row["variant_code"],
-                "interest_rate": row["interest_rate"],
-                "apy": row.get("apy"),
-                "rate_type": row["rate_type"],
-                "term_value": row.get("term_value"),
-                "term_unit": row.get("term_unit"),
-                "term_days": row.get("term_days"),
-                "currency": row["currency"]
-                if pd.notnull(row.get("currency"))
-                else "PLN",
-                "capitalization": row.get("capitalization"),
-                "interest_payout": row.get("interest_payout"),
-                "inflation_indexed": row.get("inflation_indexed"),
-                "early_termination": row.get("early_termination"),
-                "interest_details": row.get("interest_details"),
-                "additional_condition": row.get("additional_condition"),
-            },
+                **row,
+                "currency": row["currency"] or "PLN",
+                "interest_payout": None if payout is None else payout == "Yes",
+                "additional_conditions": split_conditions(row["additional_condition"]),
+            }
         )
-    print(f"Inserted/Updated {len(variants_df)} variants")
+
+    conn.execute(
+        text("""
+            INSERT INTO offer_variant (
+                product_id, variant_code, interest_rate, apy, rate_type,
+                term_value, term_unit, term_days, currency,
+                capitalization, interest_payout, interest_payout_freq,
+                inflation_indexed, early_termination,
+                interest_details, additional_conditions
+            )
+            SELECT p.id, :variant_code, :interest_rate, :apy, :rate_type,
+                :term_value, :term_unit, :term_days, :currency,
+                :capitalization, :interest_payout, :interest_payout_freq,
+                :inflation_indexed, :early_termination,
+                :interest_details, :additional_conditions
+            FROM product p
+            JOIN institution i ON i.id = p.institution_id
+            WHERE p.code = :product_code AND i.code = :bank_code
+        """),
+        rows,
+    )
+    print(f"Inserted {len(rows)} variants")
 
 
+# Column order of the bonds CSV; None marks columns we don't use
 BOND_COLUMNS = [
     "symbol",
     "duration",
@@ -130,37 +119,127 @@ BOND_COLUMNS = [
     "interest_rate",
     "institution_name",
     "name",
-    "cash_flow_dates",
-    "cash_flow_names",
+    None,  # cash flow dates - schedule is computed by the app
+    None,  # cash flow names
     "additional_requirement_1",
     "additional_requirement_2",
 ]
 
+PAYOUT_FREQUENCIES = {"Monthly": "monthly", "Annually": "annual"}
+BOND_INSTITUTION_CODE = "MF"
 
-def insert_bonds(conn, csv_path: str):
-    """Loads bonds CSV and inserts rows into the bond table."""
-    print(f"Loading bonds from {csv_path}...")
+# Margins from the Ministry of Finance offer terms (decimal fractions)
+BOND_MARGINS = {
+    "ROR": Decimal("0.0000"),
+    "DOR": Decimal("0.0015"),
+    "COI": Decimal("0.0150"),
+    "EDO": Decimal("0.0200"),
+    "ROS": Decimal("0.0200"),
+    "ROD": Decimal("0.0250"),
+}
+# Inflation assumed for future years; defaults to the NBP inflation target
+BOND_CPI_RATE = Decimal(os.environ.get("BOND_CPI_RATE", "0.025"))
+
+
+def bond_apy(symbol: str, interest_rate: float, months: int) -> Decimal | None:
+    code = symbol.split()[0].upper()
+    rate = Decimal(str(interest_rate))
+    margin = BOND_MARGINS.get(code)
+    return calculate_apy(
+        rate,
+        compute_term_days(months, "months"),
+        None,
+        term_value=Decimal(months),
+        term_unit="months",
+        bond_code=code,
+        cpi_rate=BOND_CPI_RATE,
+        bond_margin=margin,
+        # Current ROR/DOR rate = NBP reference rate + margin
+        nbp_reference_rate=None if margin is None else rate - margin,
+    )
+
+
+def parse_bond_months(duration: str) -> int:
+    """ "3 years" -> 36, "3 months" -> 3"""
+    value, unit = duration.split()
+    if unit.startswith("year"):
+        return int(value) * 12
+    if unit.startswith("month"):
+        return int(value)
+    raise ValueError(f"Unknown bond duration: {duration!r}")
+
+
+def load_bonds(csv_path: str) -> pd.DataFrame:
+    """Reshapes the bonds CSV to match the deposits one (one product + one variant per bond)."""
     df = pd.read_csv(csv_path, dtype=str)
     df.columns = BOND_COLUMNS
     df = df[[c for c in BOND_COLUMNS if c]]
     df = df.apply(lambda col: col.str.strip()).replace({np.nan: None, "-": None})
 
-    df["rate_type"] = df["rate_type"].str.lower()
-    df["interest_rate"] = (
+    months = df["duration"].map(parse_bond_months)
+    rates = (
         df["interest_rate"].str.rstrip("%").str.replace(",", ".").astype(float) / 100
     )
-    for col in ["interest_payout", "inflation_indexed", "early_redemption"]:
-        df[col] = df[col] == "Yes"
+    capitalization = (
+        df["capitalization"]
+        .str.lower()
+        .str.replace(" ", "_")
+        .replace({"annually": "annual"})
+    )
+    conditions = (
+        df["additional_requirement_1"].fillna("")
+        + " | "
+        + df["additional_requirement_2"].fillna("")
+    )
 
-    for row in df.to_dict("records"):
-        conn.execute(
-            text(f"""
-                INSERT INTO bond ({", ".join(row)})
-                VALUES ({", ".join(":" + k for k in row)})
-            """),
-            row,
+    return pd.DataFrame(
+        {
+            "bank_code": BOND_INSTITUTION_CODE,
+            "institution_name": df["institution_name"],
+            "product_code": df["symbol"],
+            "product_name": df["name"],
+            "product_type": "treasury_bond",
+            "variant_code": df["name"],
+            "interest_rate": rates,
+            "apy": [bond_apy(s, r, m) for s, r, m in zip(df["symbol"], rates, months)],
+            "rate_type": df["rate_type"].str.lower(),
+            "term_value": months,
+            "term_unit": "months",
+            "term_days": [compute_term_days(m, "months") for m in months],
+            "currency": "PLN",
+            "capitalization": capitalization,
+            "interest_payout": df["interest_payout"],
+            "interest_payout_freq": df["interest_payout_freq"].map(PAYOUT_FREQUENCIES),
+            "inflation_indexed": df["inflation_indexed"] == "Yes",
+            "early_termination": df["early_redemption"] == "Yes",
+            "interest_details": df["interest_mechanism"],
+            "additional_condition": conditions,
+        }
+    )
+
+
+def fill_missing_apy(df: pd.DataFrame) -> pd.DataFrame:
+    """Computes APY where the source doesn't have it; drops rows where that's not possible."""
+
+    def apy(row):
+        if row["apy"] is not None:
+            return row["apy"]
+        term_value = row["term_value"]
+        return calculate_apy(
+            Decimal(str(row["interest_rate"])),
+            row["term_days"],
+            row["capitalization"],
+            term_value=None if term_value is None else Decimal(str(term_value)),
+            term_unit=row["term_unit"],
         )
-    print(f"Inserted {len(df)} bonds")
+
+    df = df.assign(apy=df.apply(apy, axis=1))
+    missing = df["apy"].isna()
+    if missing.any():
+        print(
+            "Dropped variants without APY:", ", ".join(df.loc[missing, "variant_code"])
+        )
+    return df[~missing]
 
 
 def main():
@@ -168,16 +247,24 @@ def main():
         "DATABASE_URL",
         "postgresql+psycopg2://app:app@localhost:5432/passive_investment",
     )
-    csv_path = "data/preprocessed/preprocessed_lokaty_warianty.csv"
 
-    df = load_and_clean_csv(csv_path)
-    engine = get_db_engine(db_url)
+    deposits = pd.read_csv(DEPOSITS_CSV)
+    bonds = load_bonds(BONDS_CSV)
+    names = load_institution_names(BANK_NAMES_CSV)
+    names[BOND_INSTITUTION_CODE] = bonds["institution_name"].iloc[0]
 
-    with engine.connect() as conn, conn.begin():
-        insert_banks(conn, df)
+    df = pd.concat(
+        [deposits, bonds.drop(columns="institution_name")], ignore_index=True
+    )
+    # psycopg2 needs None, not NaN, to insert NULL
+    df = df.astype(object).where(df.notna(), None)
+    df = fill_missing_apy(df)
+
+    engine = create_engine(db_url)
+    with engine.begin() as conn:
+        insert_institutions(conn, df, names)
         insert_products(conn, df)
         insert_variants(conn, df)
-        insert_bonds(conn, "data/raw/technical-details-bonds.csv")
 
 
 if __name__ == "__main__":

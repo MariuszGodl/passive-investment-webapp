@@ -14,7 +14,9 @@ def clear_rows(engine):
     print("Removing all rows from the database...")
     with engine.connect() as conn, conn.begin():
         # Truncate tables and restart identity
-        conn.execute(text("TRUNCATE TABLE bank, product, offer_variant CASCADE;"))
+        conn.execute(
+            text("TRUNCATE TABLE institution, product, offer_variant CASCADE;")
+        )
     print("Rows removed successfully.")
 
 

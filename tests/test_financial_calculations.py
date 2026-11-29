@@ -140,7 +140,7 @@ def test_offer_mapping_uses_stored_apy_and_new_technical_fields():
             "rate_type": "fixed",
             "additional_condition": None,
             "apy": Decimal("0.061234"),
-            "interest_payout": "Monthly",
+            "interest_payout": True,
             "inflation_indexed": False,
             "early_termination": True,
             "interest_details": "Interest is paid to the linked account.",
@@ -148,7 +148,7 @@ def test_offer_mapping_uses_stored_apy_and_new_technical_fields():
     )
 
     assert offer["apy"] == "6.12"
-    assert offer["interest_payout"] == "Monthly"
+    assert offer["interest_payout"] is True
     assert offer["inflation_indexed"] is False
     assert offer["early_termination"] is True
     assert offer["interest_details"] == "Interest is paid to the linked account."
