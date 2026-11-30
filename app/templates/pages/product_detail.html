@@ -140,7 +140,7 @@
                 </div>
                 <div class="space-y-4">
                     <div class="flex justify-between items-center py-2 border-b border-outline-variant/10">
-                        <span class="text-sm text-on-surface">Deposit duration</span>
+                        <span class="text-sm text-on-surface">Investment term</span>
                         <span class="font-bold text-on-surface">{{ product.duration }}</span>
                     </div>
                     <div class="flex justify-between items-center py-2 border-b border-outline-variant/10">
@@ -186,7 +186,12 @@
                     </div>
                     <div class="flex justify-between items-center py-2 border-b border-outline-variant/10">
                         <span class="text-sm text-on-surface">Interest payout</span>
-                        <span class="font-bold text-on-surface">{{ product.interest_payout or "Not recorded" }}</span>
+                        <span class="font-bold text-on-surface">
+                            {{ product.interest_payout_label }}
+                            {% if product.interest_payout and product.interest_payout_freq %}
+                                ({{ product.interest_payout_freq }})
+                            {% endif %}
+                        </span>
                     </div>
                     <div class="flex justify-between items-center py-2 border-b border-outline-variant/10">
                         <span class="text-sm text-on-surface">Inflation indexed</span>

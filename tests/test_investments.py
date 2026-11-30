@@ -63,13 +63,14 @@ def test_repeated_investments_keep_distinct_amounts_and_detail_links(monkeypatch
             "term_days": 91,
             "product_id": 1,
             "variant_id": 7001,
+            "product_code": "DEP-1",
             "variant_code": "DEP-1",
             "institution_name": "Bank",
             "name": "Deposit",
             "term_value": Decimal(3),
             "term_unit": "months",
             "rate_type": "fixed",
-            "additional_condition": None,
+            "additional_conditions": None,
             "apy": None,
             "interest_payout": None,
             "inflation_indexed": None,
@@ -80,14 +81,13 @@ def test_repeated_investments_keep_distinct_amounts_and_detail_links(monkeypatch
     user = {"id": 1, "full_name": "Test User", "email": "test@example.com"}
     records = []
 
-    def create_investment(user_id, variant_id, amount, horizon_months, profit, apy):
+    def create_investment(user_id, variant_id, amount, horizon_months, profit):
         record = {
             "id": len(records) + 1,
             "variant_id": variant_id,
             "amount": amount,
             "horizon_months": horizon_months,
             "estimated_profit": profit,
-            "apy": apy,
             "start_date": date.today(),
         }
         records.append(record)

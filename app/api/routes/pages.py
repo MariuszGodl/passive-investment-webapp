@@ -10,8 +10,8 @@ from fastapi.templating import Jinja2Templates
 from sqlalchemy.exc import IntegrityError
 
 from app.db_and_finance_functions import (
-    calculate_cash_flow_schedule,
-    calculate_estimated_profit,
+    calculate_offer_estimated_profit,
+    calculate_offer_cash_flow_schedule,
     create_user,
     create_user_investment,
     get_offer_by_variant_id,
@@ -179,16 +179,12 @@ def product_detail(request: Request, variant_id: int, investment_id: str | None 
             "estimated_profit": investment["estimated_profit"]
             or product["estimated_profit"],
         }
-        product["cash_flows"] = calculate_cash_flow_schedule(
+        product["cash_flows"] = calculate_offer_cash_flow_schedule(
+            product,
             investment["amount"],
             investment["estimated_profit"],
-            product["term_days"],
-            product["currency"],
             start_date=date.fromisoformat(investment["start_date"]),
-            term_value=Decimal(product["term_value"])
-            if product["term_value"] is not None
-            else None,
-            term_unit=product["term_unit"],
+            horizon_months=investment["horizon_months"],
         )
 
     return templates.TemplateResponse(
@@ -232,25 +228,17 @@ async def add_investment(
     if investment is not None:
         amount = investment.amount
         horizon_months = investment.horizon_months
-        rate = offer["annual_rate_decimal"]
-        estimated_profit = calculate_estimated_profit(
-            Decimal(rate) if rate is not None else None,
+        estimated_profit = calculate_offer_estimated_profit(
+            offer,
             investment.amount,
-            offer["term_days"],
-            offer["capitalization"],
-            term_value=Decimal(offer["term_value"])
-            if offer["term_value"] is not None
-            else None,
-            term_unit=offer["term_unit"],
+            horizon_months=investment.horizon_months,
         )
-    apy = Decimal(offer["apy"]) / Decimal("100") if offer["apy"] else None
     saved_investment = create_user_investment(
         user["id"],
         variant_id,
         amount,
         horizon_months,
         estimated_profit,
-        apy,
     )
     record = {
         **saved_investment,
@@ -306,27 +294,17 @@ async def estimate_products(estimate: ProductEstimateRequest):
     estimates = {}
     cash_flows = {}
     for product in products:
-        rate = product["annual_rate_decimal"]
         variant_id = str(product["variant_id"])
-        estimated_profit = calculate_estimated_profit(
-            Decimal(rate) if rate is not None else None,
+        estimated_profit = calculate_offer_estimated_profit(
+            product,
             estimate.amount,
-            product["term_days"],
-            product["capitalization"],
-            term_value=Decimal(product["term_value"])
-            if product["term_value"] is not None
-            else None,
-            term_unit=product["term_unit"],
+            horizon_months=estimate.horizon_months,
         )
         estimates[variant_id] = estimated_profit
-        cash_flows[variant_id] = calculate_cash_flow_schedule(
+        cash_flows[variant_id] = calculate_offer_cash_flow_schedule(
+            product,
             estimate.amount,
             estimated_profit,
-            product["term_days"],
-            product["currency"],
-            term_value=Decimal(product["term_value"])
-            if product["term_value"] is not None
-            else None,
-            term_unit=product["term_unit"],
+            horizon_months=estimate.horizon_months,
         )
     return {"estimates": estimates, "cash_flows": cash_flows}

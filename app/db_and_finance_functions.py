@@ -19,7 +19,9 @@ _OFFER_SELECT = """
 SELECT
     ov.id AS variant_id,
     p.id AS product_id,
-    b.code AS institution_name,
+    p.code AS product_code,
+    i.code AS institution_code,
+    i.name AS institution_name,
     p.name,
     p.product_type::text AS product_type,
     ov.variant_code,
@@ -32,19 +34,21 @@ SELECT
     ov.currency,
     ov.capitalization::text AS capitalization,
     ov.interest_payout,
+    ov.interest_payout_freq::text AS interest_payout_freq,
     ov.inflation_indexed,
     ov.early_termination,
     ov.interest_details,
-    ov.additional_condition
+    ov.additional_conditions
 FROM offer_variant AS ov
 JOIN product AS p ON p.id = ov.product_id
-JOIN bank AS b ON b.id = p.bank_id
+JOIN institution AS i ON i.id = p.institution_id
 """
 
 _PRODUCT_TYPE_LABELS = {
     "term_deposit": "Term deposit",
     "savings_account": "Savings account",
     "deposit_with_fund": "Deposit with fund",
+    "treasury_bond": "Treasury bond",
 }
 
 _CAPITALIZATION_LABELS = {
@@ -64,6 +68,15 @@ _COMPOUNDING_PERIODS = {
 }
 _DAYS_PER_YEAR = Decimal("365")
 _MONEY_QUANTUM = Decimal("0.01")
+_BOND_CPI_RATE = Decimal(os.environ.get("BOND_CPI_RATE", "0.025"))
+_BOND_MARGINS = {
+    "ROR": Decimal("0.0000"),
+    "DOR": Decimal("0.0015"),
+    "COI": Decimal("0.0150"),
+    "EDO": Decimal("0.0200"),
+    "ROS": Decimal("0.0200"),
+    "ROD": Decimal("0.0250"),
+}
 
 
 @lru_cache(maxsize=1)
@@ -252,6 +265,171 @@ def calculate_estimated_profit(
     return format(profit, "f")
 
 
+def _bond_calculation_options(
+    product_type: str,
+    product_code: str,
+    annual_rate: Decimal | None,
+) -> dict[str, Decimal | str | None]:
+    if product_type != "treasury_bond":
+        return {}
+
+    bond_code = product_code.split(maxsplit=1)[0].upper()
+    bond_margin = _BOND_MARGINS.get(bond_code)
+    nbp_reference_rate = (
+        annual_rate - bond_margin
+        if bond_code in {"ROR", "DOR"}
+        and annual_rate is not None
+        and bond_margin is not None
+        else None
+    )
+    return {
+        "bond_code": bond_code,
+        "cpi_rate": _BOND_CPI_RATE,
+        "bond_margin": bond_margin,
+        "nbp_reference_rate": nbp_reference_rate,
+    }
+
+
+def calculate_offer_estimated_profit(
+    offer: Mapping[str, Any],
+    investment_amount: Decimal | None,
+    *,
+    horizon_months: int | None = None,
+) -> str | None:
+    offer = _apply_horizon_to_open_ended_offer(offer, horizon_months)
+    rate = offer["annual_rate_decimal"]
+    annual_rate = Decimal(rate) if rate is not None else None
+    coupon_rates = _bond_coupon_rates(offer, annual_rate)
+    payout_frequency = offer.get("interest_payout_freq")
+    if investment_amount is not None and coupon_rates:
+        divisor = Decimal(12) if payout_frequency == "monthly" else Decimal(1)
+        profit = sum(
+            (
+                investment_amount * coupon_rate / divisor
+            ).quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+            for coupon_rate in coupon_rates
+        )
+        return format(profit, "f")
+
+    return calculate_estimated_profit(
+        annual_rate,
+        investment_amount,
+        offer["term_days"],
+        offer["capitalization"],
+        term_value=Decimal(offer["term_value"])
+        if offer["term_value"] is not None
+        else None,
+        term_unit=offer["term_unit"],
+        **_bond_calculation_options(
+            offer["product_type"],
+            offer["product_code"],
+            annual_rate,
+        ),
+    )
+
+
+def _bond_coupon_rates(
+    offer: Mapping[str, Any],
+    annual_rate: Decimal | None,
+) -> list[Decimal]:
+    if (
+        offer["product_type"] != "treasury_bond"
+        or not offer.get("interest_payout")
+        or annual_rate is None
+        or offer["term_value"] is None
+    ):
+        return []
+
+    options = _bond_calculation_options(
+        offer["product_type"],
+        offer["product_code"],
+        annual_rate,
+    )
+    bond_code = options["bond_code"]
+    term_months = int(Decimal(offer["term_value"]))
+    frequency = offer.get("interest_payout_freq")
+    if frequency == "monthly" and bond_code in {"ROR", "DOR"}:
+        future_rate = options["nbp_reference_rate"] + options["bond_margin"]
+        return [annual_rate, *([future_rate] * max(term_months - 1, 0))]
+    if frequency == "annual" and bond_code == "COI":
+        term_years = term_months // 12
+        future_rate = options["cpi_rate"] + options["bond_margin"]
+        return [annual_rate, *([future_rate] * max(term_years - 1, 0))]
+    return []
+
+
+def calculate_offer_cash_flow_schedule(
+    offer: Mapping[str, Any],
+    investment_amount: Decimal | None,
+    estimated_profit: str | None,
+    *,
+    start_date: date | None = None,
+    horizon_months: int | None = None,
+) -> list[dict[str, str]]:
+    offer = _apply_horizon_to_open_ended_offer(offer, horizon_months)
+    annual_rate_text = offer["annual_rate_decimal"]
+    annual_rate = Decimal(annual_rate_text) if annual_rate_text is not None else None
+    coupon_rates = _bond_coupon_rates(offer, annual_rate)
+    if not coupon_rates or investment_amount is None:
+        return calculate_cash_flow_schedule(
+            investment_amount,
+            estimated_profit,
+            offer["term_days"],
+            offer["currency"],
+            start_date=start_date,
+            term_value=Decimal(offer["term_value"])
+            if offer["term_value"] is not None
+            else None,
+            term_unit=offer["term_unit"],
+        )
+
+    start_date = start_date or date.today()
+    frequency = offer["interest_payout_freq"]
+    divisor = Decimal(12) if frequency == "monthly" else Decimal(1)
+    principal = investment_amount.quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+    flows = [{
+        "date": start_date.isoformat(),
+        "operation": "Bond purchase",
+        "amount": format(-principal, "f"),
+        "currency": offer["currency"],
+    }]
+    for period, coupon_rate in enumerate(coupon_rates, start=1):
+        coupon = (investment_amount * coupon_rate / divisor).quantize(
+            _MONEY_QUANTUM,
+            rounding=ROUND_HALF_UP,
+        )
+        is_maturity = period == len(coupon_rates)
+        payout_date = _add_months(
+            start_date,
+            period if frequency == "monthly" else period * 12,
+        )
+        flows.append(
+            {
+                "date": payout_date.isoformat(),
+                "operation": "Interest payout and bond redemption"
+                if is_maturity
+                else "Interest payout",
+                "amount": format(coupon + principal if is_maturity else coupon, "f"),
+                "currency": offer["currency"],
+            }
+        )
+    return flows
+
+
+def _apply_horizon_to_open_ended_offer(
+    offer: Mapping[str, Any],
+    horizon_months: int | None,
+) -> Mapping[str, Any]:
+    if offer["term_days"] is not None or horizon_months is None:
+        return offer
+    return {
+        **offer,
+        "term_days": max(1, round(horizon_months * 365 / 12)),
+        "term_value": str(horizon_months),
+        "term_unit": "months",
+    }
+
+
 def calculate_cash_flow_schedule(
     investment_amount: Decimal | None,
     estimated_profit: str | None,
@@ -309,6 +487,8 @@ def _map_offer(row: Mapping[Any, Any]) -> dict[str, Any]:
         else None
     )
     term_days = row["term_days"]
+    interest_payout = row.get("interest_payout")
+    interest_payout_freq = row.get("interest_payout_freq")
     min_amount = None
     max_amount = None
     apy = row.get("apy")
@@ -319,6 +499,11 @@ def _map_offer(row: Mapping[Any, Any]) -> dict[str, Any]:
             capitalization,
             term_value=row["term_value"],
             term_unit=row["term_unit"],
+            **_bond_calculation_options(
+                product_type,
+                row["product_code"],
+                interest_rate,
+            ),
         )
     apy_percent = (
         format(
@@ -352,6 +537,7 @@ def _map_offer(row: Mapping[Any, Any]) -> dict[str, Any]:
         "id": row["product_id"],
         "variant_id": row["variant_id"],
         "variant_code": row["variant_code"],
+        "product_code": row["product_code"],
         "product_type": product_type,
         "term_days": term_days,
         "term_value": _format_decimal(row["term_value"]),
@@ -376,7 +562,8 @@ def _map_offer(row: Mapping[Any, Any]) -> dict[str, Any]:
             term_days,
             product_type,
         ),
-        "requirement": row["additional_condition"] or "No additional conditions listed",
+        "requirement": " ".join(row["additional_conditions"] or [])
+        or "No additional conditions listed",
         "interest_rate": interest_rate_percent,
         "rate_type": row["rate_type"],
         "rate_type_label": row["rate_type"].capitalize(),
@@ -387,13 +574,24 @@ def _map_offer(row: Mapping[Any, Any]) -> dict[str, Any]:
             capitalization,
             "Not recorded",
         ),
-        "payout_description": _CAPITALIZATION_LABELS.get(
-            capitalization,
-            "Capitalization not recorded",
+        "payout_description": (
+            f"{interest_payout_freq.capitalize()} interest payouts"
+            if interest_payout and interest_payout_freq
+            else "Capitalization: "
+            + _CAPITALIZATION_LABELS.get(
+                capitalization,
+                "not recorded",
+            )
         ),
         "estimated_profit": estimated_profit,
         "cash_flows": cash_flows,
-        "interest_payout": row.get("interest_payout"),
+        "interest_payout": interest_payout,
+        "interest_payout_label": (
+            "Yes" if interest_payout is True else "No"
+            if interest_payout is False
+            else "Not recorded"
+        ),
+        "interest_payout_freq": interest_payout_freq,
         "inflation_indexed": row.get("inflation_indexed"),
         "early_termination": row.get("early_termination"),
         "interest_details": row.get("interest_details"),
@@ -413,7 +611,7 @@ def get_offers(
         query += " WHERE ov.id IN :variant_ids"
         parameters["variant_ids"] = list(variant_ids)
 
-    query += " ORDER BY b.name, p.name, ov.term_days NULLS LAST, ov.interest_rate DESC, ov.id"
+    query += " ORDER BY i.name, p.name, ov.term_days NULLS LAST, ov.interest_rate DESC, ov.id"
     statement = text(query)
     if variant_ids is not None:
         statement = statement.bindparams(bindparam("variant_ids", expanding=True))
@@ -538,7 +736,7 @@ def get_user_investments(user_id: int) -> list[dict[str, Any]]:
             connection.execute(
                 text(
                     "SELECT id, variant_id, amount, horizon_months, estimated_profit, "
-                    "apy, start_date FROM user_investment "
+                    "start_date FROM user_investment "
                     "WHERE user_id = :user_id ORDER BY created_at, id"
                 ),
                 {"user_id": user_id},
@@ -555,7 +753,7 @@ def get_user_investment(user_id: int, investment_id: int) -> dict[str, Any] | No
             connection.execute(
                 text(
                     "SELECT id, variant_id, amount, horizon_months, estimated_profit, "
-                    "apy, start_date FROM user_investment "
+                    "start_date FROM user_investment "
                     "WHERE user_id = :user_id AND id = :investment_id"
                 ),
                 {"user_id": user_id, "investment_id": investment_id},
@@ -572,18 +770,17 @@ def create_user_investment(
     amount: Decimal | None,
     horizon_months: int | None,
     estimated_profit: str | None,
-    apy: Decimal | None,
 ) -> dict[str, Any]:
     with _get_engine().begin() as connection:
         row = (
             connection.execute(
                 text(
                     "INSERT INTO user_investment "
-                    "(user_id, variant_id, amount, horizon_months, estimated_profit, apy) "
+                    "(user_id, variant_id, amount, horizon_months, estimated_profit) "
                     "VALUES (:user_id, :variant_id, :amount, :horizon_months, "
-                    ":estimated_profit, :apy) "
+                    ":estimated_profit) "
                     "RETURNING id, variant_id, amount, horizon_months, "
-                    "estimated_profit, apy, start_date"
+                    "estimated_profit, start_date"
                 ),
                 {
                     "user_id": user_id,
@@ -591,7 +788,6 @@ def create_user_investment(
                     "amount": amount,
                     "horizon_months": horizon_months,
                     "estimated_profit": estimated_profit,
-                    "apy": apy,
                 },
             )
             .mappings()

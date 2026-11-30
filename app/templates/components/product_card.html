@@ -6,6 +6,7 @@
     data-term-days="{{ product.term_days if product.term_days is not none else '' }}"
     data-min-amount="{{ product.min_amount if product.min_amount is not none else '' }}"
     data-max-amount="{{ product.max_amount if product.max_amount is not none else '' }}"
+    data-interest-payout="{{ 'true' if product.interest_payout else 'false' }}"
     data-rate="{{ product.annual_rate if product.annual_rate is not none else '' }}"
     data-capitalization="{{ product.capitalization or '' }}"
     class="bg-white rounded-xl p-10 shadow-sm hover:shadow-xl transition-all border border-outline-variant/10 flex flex-col md:flex-row md:items-center justify-between group relative overflow-hidden min-h-[180px] cursor-pointer block"
@@ -96,7 +97,7 @@
         </div>
 
         <p class="mt-4 text-[11px] text-on-surface font-semibold text-center w-full min-w-[200px]">
-            Capitalization: {{ product.payout_description }}
+            {{ product.payout_description }}
         </p>
     </div>
 </a>
