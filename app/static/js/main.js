@@ -149,13 +149,13 @@ if (detailEstimate) {
     const configuration = sessionStorage.getItem("investmentConfiguration");
     if (configuration && !detailEstimate.dataset.savedInvestment) {
         try {
-            const { amount } = JSON.parse(configuration);
+            const { amount, horizon_months } = JSON.parse(configuration);
             const variantId = Number(detailEstimate.dataset.variantId);
             if (amount > 0 && variantId) {
                 fetch("/api/estimates", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ amount, variant_ids: [variantId] }),
+                    body: JSON.stringify({ amount, horizon_months, variant_ids: [variantId] }),
                 })
                     .then((response) => {
                         if (!response.ok) {
@@ -232,10 +232,9 @@ async function showRecommendations(event) {
         const productTypeAllowed = isBankDeposit
             ? productTypes.includes("bank_deposits")
             : productTypes.includes("treasury_bonds");
-        const capitalization = card.dataset.capitalization;
-        const payoutAllowed = !capitalization
-            || (payoutMethods.includes("at_end") && ["at_maturity", "at_promo_end"].includes(capitalization))
-            || (payoutMethods.includes("during_term") && ["monthly", "quarterly", "daily", "annual"].includes(capitalization));
+        const payoutAllowed = card.dataset.interestPayout === "true"
+            ? payoutMethods.includes("during_term")
+            : payoutMethods.includes("at_end");
 
         return productTypeAllowed
             && payoutAllowed
@@ -262,6 +261,7 @@ async function showRecommendations(event) {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     amount,
+                    horizon_months: horizonMonths,
                     variant_ids: matches.map((card) => Number(card.dataset.variantId)),
                 }),
             });

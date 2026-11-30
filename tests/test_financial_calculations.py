@@ -8,6 +8,8 @@ from app.db_and_finance_functions import (
     calculate_apy,
     calculate_cash_flow_schedule,
     calculate_estimated_profit,
+    calculate_offer_cash_flow_schedule,
+    calculate_offer_estimated_profit,
 )
 
 
@@ -110,7 +112,8 @@ def test_offer_apy_percentage_is_rounded_to_two_decimal_places(
             "term_value": Decimal(12),
             "term_unit": "months",
             "rate_type": "fixed",
-            "additional_condition": None,
+            "product_code": "DEP-1",
+            "additional_conditions": None,
             "apy": None,
             "interest_payout": None,
             "inflation_indexed": None,
@@ -138,7 +141,8 @@ def test_offer_mapping_uses_stored_apy_and_new_technical_fields():
             "term_value": Decimal(12),
             "term_unit": "months",
             "rate_type": "fixed",
-            "additional_condition": None,
+            "product_code": "DEP-1",
+            "additional_conditions": None,
             "apy": Decimal("0.061234"),
             "interest_payout": True,
             "inflation_indexed": False,
@@ -152,6 +156,114 @@ def test_offer_mapping_uses_stored_apy_and_new_technical_fields():
     assert offer["inflation_indexed"] is False
     assert offer["early_termination"] is True
     assert offer["interest_details"] == "Interest is paid to the linked account."
+
+
+@pytest.mark.parametrize(
+    ("bond_code", "rate", "term_months", "frequency", "expected_profit"),
+    [
+        ("ROR", "0.04", 12, "monthly", "39.96"),
+        ("COI", "0.0475", 48, "annual", "167.50"),
+    ],
+)
+def test_bond_coupon_estimates_and_cash_flows(
+    bond_code,
+    rate,
+    term_months,
+    frequency,
+    expected_profit,
+):
+    offer = _map_offer(
+        {
+            "product_type": "treasury_bond",
+            "capitalization": "at_maturity",
+            "currency": "PLN",
+            "interest_rate": Decimal(rate),
+            "term_days": round(term_months * 365 / 12),
+            "product_id": 1,
+            "variant_id": 2,
+            "product_code": bond_code,
+            "variant_code": f"{bond_code}-TEST",
+            "institution_code": "MF",
+            "institution_name": "Ministry of Finance",
+            "name": f"{bond_code} test bond",
+            "term_value": Decimal(term_months),
+            "term_unit": "months",
+            "rate_type": "variable",
+            "additional_conditions": ["Eligibility requirement"],
+            "apy": None,
+            "interest_payout": True,
+            "interest_payout_freq": frequency,
+            "inflation_indexed": bond_code == "COI",
+            "early_termination": True,
+            "interest_details": "Bond coupon rules",
+        }
+    )
+
+    profit = calculate_offer_estimated_profit(offer, Decimal("1000"))
+    flows = calculate_offer_cash_flow_schedule(
+        offer,
+        Decimal("1000"),
+        profit,
+        start_date=date(2026, 1, 1),
+    )
+
+    assert offer["badge"] == "Treasury bond"
+    assert offer["requirement"] == "Eligibility requirement"
+    assert offer["interest_payout_label"] == "Yes"
+    assert profit == expected_profit
+    assert (
+        len(flows) == term_months + 1
+        if frequency == "monthly"
+        else term_months // 12 + 1
+    )
+    assert flows[0]["operation"] == "Bond purchase"
+    assert flows[-1]["operation"] == "Interest payout and bond redemption"
+
+
+def test_open_ended_savings_estimate_uses_requested_horizon():
+    offer = _map_offer(
+        {
+            "product_type": "savings_account",
+            "capitalization": "monthly",
+            "currency": "PLN",
+            "interest_rate": Decimal("0.045"),
+            "term_days": None,
+            "product_id": 1,
+            "variant_id": 3,
+            "product_code": "SAV-1",
+            "variant_code": "SAV-1",
+            "institution_code": "BANK",
+            "institution_name": "Bank",
+            "name": "Savings account",
+            "term_value": None,
+            "term_unit": None,
+            "rate_type": "fixed",
+            "additional_conditions": None,
+            "apy": Decimal("0.0459398250405896"),
+            "interest_payout": False,
+            "interest_payout_freq": None,
+            "inflation_indexed": False,
+            "early_termination": None,
+            "interest_details": None,
+        }
+    )
+
+    profit = calculate_offer_estimated_profit(
+        offer,
+        Decimal("10000"),
+        horizon_months=3,
+    )
+    flows = calculate_offer_cash_flow_schedule(
+        offer,
+        Decimal("10000"),
+        profit,
+        start_date=date(2026, 1, 1),
+        horizon_months=3,
+    )
+
+    assert profit == "112.92"
+    assert flows[-1]["date"] == "2026-04-01"
+    assert flows[-1]["amount"] == "10112.92"
 
 
 def test_cash_flow_schedule_has_initial_outflow_and_single_maturity_payout():
