@@ -211,7 +211,11 @@ def test_bond_coupon_estimates_and_cash_flows(
     assert offer["requirement"] == "Eligibility requirement"
     assert offer["interest_payout_label"] == "Yes"
     assert profit == expected_profit
-    assert len(flows) == term_months + 1 if frequency == "monthly" else term_months // 12 + 1
+    assert (
+        len(flows) == term_months + 1
+        if frequency == "monthly"
+        else term_months // 12 + 1
+    )
     assert flows[0]["operation"] == "Bond purchase"
     assert flows[-1]["operation"] == "Interest payout and bond redemption"
 

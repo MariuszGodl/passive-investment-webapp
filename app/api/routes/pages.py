@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import secrets
-from decimal import Decimal
 from datetime import date
 
 from fastapi import APIRouter, HTTPException, Request

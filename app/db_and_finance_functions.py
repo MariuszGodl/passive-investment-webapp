@@ -304,9 +304,9 @@ def calculate_offer_estimated_profit(
     if investment_amount is not None and coupon_rates:
         divisor = Decimal(12) if payout_frequency == "monthly" else Decimal(1)
         profit = sum(
-            (
-                investment_amount * coupon_rate / divisor
-            ).quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP)
+            (investment_amount * coupon_rate / divisor).quantize(
+                _MONEY_QUANTUM, rounding=ROUND_HALF_UP
+            )
             for coupon_rate in coupon_rates
         )
         return format(profit, "f")
@@ -387,12 +387,14 @@ def calculate_offer_cash_flow_schedule(
     frequency = offer["interest_payout_freq"]
     divisor = Decimal(12) if frequency == "monthly" else Decimal(1)
     principal = investment_amount.quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP)
-    flows = [{
-        "date": start_date.isoformat(),
-        "operation": "Bond purchase",
-        "amount": format(-principal, "f"),
-        "currency": offer["currency"],
-    }]
+    flows = [
+        {
+            "date": start_date.isoformat(),
+            "operation": "Bond purchase",
+            "amount": format(-principal, "f"),
+            "currency": offer["currency"],
+        }
+    ]
     for period, coupon_rate in enumerate(coupon_rates, start=1):
         coupon = (investment_amount * coupon_rate / divisor).quantize(
             _MONEY_QUANTUM,
@@ -587,7 +589,9 @@ def _map_offer(row: Mapping[Any, Any]) -> dict[str, Any]:
         "cash_flows": cash_flows,
         "interest_payout": interest_payout,
         "interest_payout_label": (
-            "Yes" if interest_payout is True else "No"
+            "Yes"
+            if interest_payout is True
+            else "No"
             if interest_payout is False
             else "Not recorded"
         ),
